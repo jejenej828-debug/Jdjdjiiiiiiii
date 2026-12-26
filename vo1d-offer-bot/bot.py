@@ -25,9 +25,14 @@ QR_CACHE = "qr_cache"
 FONT_PATH = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
 FONT_BOLD = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
 
-logging.basicConfig(level=logging.INFO,
-    handlers=[RotatingFileHandler("bot.log", maxBytes=5_000_000, backupCount=3),
-              logging.StreamHandler()])
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+    handlers=[
+        RotatingFileHandler("bot.log", maxBytes=5_000_000, backupCount=3),
+        logging.StreamHandler(),
+    ],
+)
 log = logging.getLogger("vo1d")
 
 bot = Bot(BOT_TOKEN)
@@ -142,12 +147,17 @@ NET_PREFIX = {"BNB":"0x","ETH":"0x","USDT":"T","BTC":"bc1","SOL":"","TON":"EQ"}
 
 def load_db():
     if os.path.exists(DATA_FILE):
-        with open(DATA_FILE) as f: return json.load(f)
+        try:
+            with open(DATA_FILE) as f: return json.load(f)
+        except Exception:
+            log.exception("data.json broken, recreating")
     return {"users": {}, "used_keys": [], "offers": {}, "wallets": {}, "banned": [], "history": []}
 
 def save_db(db):
-    with open(DATA_FILE, "w") as f:
+    tmp = DATA_FILE + ".tmp"
+    with open(tmp, "w") as f:
         json.dump(db, f, indent=2, ensure_ascii=False)
+    os.replace(tmp, DATA_FILE)
 
 DB = load_db()
 os.makedirs(QR_CACHE, exist_ok=True)
@@ -187,6 +197,7 @@ def dur_kb():
         [InlineKeyboardButton(text="24 часа", callback_data="dur:24")],
         [InlineKeyboardButton(text="48 часов", callback_data="dur:48")],
         [InlineKeyboardButton(text="72 часа", callback_data="dur:72")],
+        [InlineKeyboardButton(text="Отмена", callback_data="dur:cancel")],
     ])
 
 def is_banned(uid):
@@ -200,12 +211,27 @@ def is_active(uid):
 async def notify_admin(text: str):
     if ADMIN_ID:
         try: await bot.send_message(ADMIN_ID, text)
-        except Exception: pass
+        except Exception: log.exception("notify_admin failed")
 
 def validate_wallet(net, addr):
     pref = NET_PREFIX.get(net, "")
     if pref and not addr.startswith(pref): return False
+    if net == "ETH" and not re.match(r"^0x[0-9a-fA-F]{40}$", addr): return False
+    if net == "BNB" and not re.match(r"^0x[0-9a-fA-F]{40}$", addr): return False
+    if net == "BTC" and not re.match(r"^bc1[a-z0-9]{25,62}$", addr): return False
     return len(addr) >= 20
+
+async def delete_msg(chat_id: int, msg_id: int, business: bool = False):
+    try:
+        if business:
+            await bot.delete_business_messages(business_connection_id=chat_id, message_ids=[msg_id])
+        else:
+            await bot.delete_message(chat_id, msg_id)
+    except Exception:
+        try:
+            await bot.delete_message(chat_id, msg_id)
+        except Exception:
+            log.warning("delete failed chat=%s msg=%s business=%s", chat_id, msg_id, business)
 
 def grant_key(uid, key):
     key = key.strip().upper()
@@ -227,9 +253,7 @@ def grant_key(uid, key):
     return "Ключ не найден.", None
 
 def render_qr_themed(data, theme_key, net_label):
-    cache_file = os.path.join(QR_CACHE, f"{theme_key}_{net_label.replace(' ','_')}.png")
-    if os.path.exists(cache_file):
-        with open(cache_file, "rb") as f: return f.read()
+    cache_file = os.path.join(QR_CACHE, f"{theme_key}_{net_label.replace(' ','_')}_{uuid.uuid4().hex[:6]}.png")
     t = QR_THEMES[theme_key]
     bg, fg = t["bg"], t["fg"]
     qr = qrcode.QRCode(box_size=8, border=2)
@@ -255,9 +279,7 @@ def render_qr_themed(data, theme_key, net_label):
         d.text((60, 595), "Verify you are human", font=f_mid, fill=(30,30,30))
         d.rectangle((W-140, 600, W-60, 640), outline=(30,30,30), width=2)
     buf = io.BytesIO(); img.save(buf, "PNG")
-    data_out = buf.getvalue()
-    with open(cache_file, "wb") as f: f.write(data_out)
-    return data_out
+    return buf.getvalue()
 
 @dp.message(Command("start"))
 async def cmd_start(msg: Message):
@@ -293,7 +315,7 @@ async def cmd_admin(msg: Message):
     ]
     active = [(uid, u) for uid, u in users.items() if u.get("active_until")]
     if not active: lines.append("— пока никого —")
-    for uid, u in active:
+    for uid, u in active[:15]:
         lines.append(f"• {uid} — {u.get('plan','?')} до {u['active_until'][:16]}")
     await msg.answer("\n".join(lines),
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
@@ -336,7 +358,7 @@ async def admin_offers(cq: CallbackQuery):
     offers = DB.get("offers", {})
     lines = [f"История офферов ({len(offers)})\n"]
     for oid, o in list(offers.items())[-20:]:
-        lines.append(f"{oid} — {o['price']} {o['cur']} — {o['ts'][:16]}")
+        lines.append(f"{oid} — {o['price']} {o['cur']} — {o['ts'][:16]} — {o.get('status','?')}")
     if not offers: lines.append("— пусто —")
     await cq.message.edit_text("\n".join(lines),
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅ Назад", callback_data="admin:back")]]))
@@ -433,6 +455,10 @@ async def cmd_setwallet(msg: Message):
     DB["wallets"][net] = addr; save_db(DB)
     await msg.answer(f"Кошелёк {net} сохранён:\n{addr}")
 
+@dp.business_message(Command("setwallet"))
+async def cmd_setwallet_biz(msg: Message):
+    await cmd_setwallet(msg)
+
 @dp.callback_query(F.data == "qr:start")
 async def qr_start(cq: CallbackQuery, state: FSMContext):
     if not is_active(cq.from_user.id):
@@ -476,8 +502,8 @@ async def _offer_impl(msg: Message):
     link, price, cur = m.group(1), float(m.group(2).replace(",", ".")), m.group(3).upper()
     if price <= 0 or price > 1_000_000:
         return await msg.answer("Цена от 1 до 1 000 000.")
-    try: await bot.delete_message(msg.chat.id, msg.message_id)
-    except Exception: pass
+    business = bool(getattr(msg, "business_connection_id", None))
+    await delete_msg(msg.chat.id, msg.message_id, business=business)
     await msg.answer("Выбери срок действия оффера:", reply_markup=dur_kb())
     OFFER_TMP[msg.from_user.id] = {"link": link, "price": int(price), "cur": cur}
 
@@ -491,7 +517,12 @@ async def cmd_offer_biz(msg: Message):
 
 @dp.callback_query(F.data.startswith("dur:"))
 async def offer_dur(cq: CallbackQuery):
-    dur = int(cq.data.split(":")[1])
+    raw = cq.data.split(":")[1]
+    if raw == "cancel":
+        OFFER_TMP.pop(cq.from_user.id, None)
+        await cq.message.edit_text("Отменено.")
+        return await cq.answer()
+    dur = int(raw)
     tmp = OFFER_TMP.pop(cq.from_user.id, None)
     if not tmp: return await cq.answer("Черновик потерян, повтори /offer", show_alert=True)
     oid = "of_" + uuid.uuid4().hex[:4]
@@ -507,8 +538,8 @@ async def _got_offer_impl(msg: Message):
     oid = msg.text.strip()
     offer = DB["offers"].get(oid)
     if not offer: return
-    try: await bot.delete_message(msg.chat.id, msg.message_id)
-    except Exception: pass
+    business = bool(getattr(msg, "business_connection_id", None))
+    await delete_msg(msg.chat.id, msg.message_id, business=business)
     exp = datetime.fromisoformat(offer["ts"]) + timedelta(hours=offer.get("dur", 48))
     def ttl_str():
         left = exp - datetime.now(timezone.utc)
@@ -525,7 +556,7 @@ async def _got_offer_impl(msg: Message):
         InlineKeyboardButton(text="✕ Отклонить", callback_data=f"decl:{oid}"),
         InlineKeyboardButton(text="✓ Принять", url=f"https://t.me/{TARGET_USERNAME}"),
     ]])
-    sent = await msg.answer(build_text(ttl_str()), reply_markup=kb, disable_web_page_preview=True)
+    sent = await msg.answer(build_text(ttl_str()), reply_markup=kb, disable_web_page_preview=False)
     DB["offers"][oid]["status"] = "sent"; save_db(DB)
     for _ in range(10):
         await asyncio.sleep(60)
@@ -534,7 +565,7 @@ async def _got_offer_impl(msg: Message):
                 await sent.edit_text("Предложение истекло.", reply_markup=None)
                 DB["offers"][oid]["status"] = "expired"; save_db(DB)
                 break
-            await sent.edit_text(build_text(ttl_str()), reply_markup=kb, disable_web_page_preview=True)
+            await sent.edit_text(build_text(ttl_str()), reply_markup=kb, disable_web_page_preview=False)
         except Exception:
             break
 
@@ -545,14 +576,6 @@ async def got_offer_code(msg: Message):
 @dp.business_message(F.text.regexp(r"^of_[0-9a-f]{4}$"))
 async def got_offer_code_biz(msg: Message):
     await _got_offer_impl(msg)
-
-@dp.message(Command("setwallet"))
-async def cmd_setwallet_plain(msg: Message):
-    await cmd_setwallet(msg)
-
-@dp.business_message(Command("setwallet"))
-async def cmd_setwallet_biz(msg: Message):
-    await cmd_setwallet(msg)
 
 @dp.callback_query(F.data.startswith("decl:"))
 async def on_decline(cq: CallbackQuery):
