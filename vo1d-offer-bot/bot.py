@@ -19,7 +19,7 @@ BOT_TOKEN = os.environ["BOT_TOKEN"]
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "0"))
 TARGET_USERNAME = "vo1droot"
 CREATOR = "VO1D"
-DATA_FILE = "/data/data.json"
+DATA_FILE = "data.json"
 FONT_PATH = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
 FONT_BOLD = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
 
@@ -33,9 +33,6 @@ PLANS = {
     "forever": {"label": "Навсегда",  "price": 1500, "days": 36500},
 }
 
-# ============================================================
-# 400 ФИКСИРОВАННЫХ КЛЮЧЕЙ (100 × 4)
-# ============================================================
 KEYS_POOL = {
     "week": [
         "WK-01-8F3A","WK-02-C91B","WK-03-A27D","WK-04-E54C","WK-05-B83E",
@@ -250,7 +247,6 @@ async def cmd_start(msg: Message):
         reply_markup=main_menu(),
     )
 
-# ==================== АДМИНКА ====================
 @dp.message(Command("admin"))
 async def cmd_admin(msg: Message):
     if msg.from_user.id != ADMIN_ID:
@@ -315,7 +311,6 @@ async def admin_back(cq: CallbackQuery):
     await cq.message.answer("👑 Админ-панель: /admin")
     await cq.answer()
 
-# ==================== ПОЛЬЗОВАТЕЛЬСКОЕ ====================
 @dp.callback_query(F.data == "about")
 async def about(cq: CallbackQuery):
     await cq.message.edit_text(
@@ -364,7 +359,7 @@ async def buy_plan(cq: CallbackQuery):
             [InlineKeyboardButton(text="⬅ Назад", callback_data="buy:menu")],
         ]),
     )
-    await notify_admin(f"💰 Кто-то нажал «Купить» тариф {v['label']}\nUser: <code>{cq.from_user.id}</code> ({cq.from_user.full_name})")
+    await notify_admin(f"💰 Нажали «Купить» тариф {v['label']}\nUser: <code>{cq.from_user.id}</code> ({cq.from_user.full_name})")
     await cq.answer()
 
 @dp.callback_query(F.data == "enter:key")
@@ -387,4 +382,125 @@ async def got_key(msg: Message, state: FSMContext):
             f"Ключ: <code>{msg.text.upper().strip()}</code>"
         )
 
-@dp.message(Command("setwallet
+@dp.message(Command("setwallet"))
+async def cmd_setwallet(msg: Message):
+    if not is_active(msg.from_user.id):
+        return await msg.answer("Сначала активируй доступ!")
+    parts = (msg.text or "").split(maxsplit=2)
+    if len(parts) < 3 or parts[1].upper() not in NET_LABELS:
+        return await msg.answer("Формат: <code>/setwallet ETH 0x...</code>\nСети: " + ", ".join(NET_LABELS))
+    net, addr = parts[1].upper(), parts[2].strip()
+    DB["wallets"][net] = addr; save_db(DB)
+    await msg.answer(f"✅ Кошелёк <b>{net}</b> сохранён:\n<code>{addr}</code>")
+
+@dp.callback_query(F.data == "qr:start")
+async def qr_start(cq: CallbackQuery, state: FSMContext):
+    if not is_active(cq.from_user.id):
+        return await cq.answer("Сначала активируй доступ!", show_alert=True)
+    await state.set_state(Flow.waiting_qr_theme)
+    await cq.message.edit_text("📱 Выбери тему QR:", reply_markup=themes_kb())
+    await cq.answer()
+
+@dp.callback_query(F.data.startswith("qrth:"))
+async def qr_theme(cq: CallbackQuery, state: FSMContext):
+    th = cq.data.split(":")[1]
+    await state.update_data(theme=th)
+    await state.set_state(Flow.waiting_qr_net)
+    await cq.message.edit_text("Сеть:", reply_markup=nets_kb())
+    await cq.answer()
+
+@dp.callback_query(F.data.startswith("qrnet:"))
+async def qr_net(cq: CallbackQuery, state: FSMContext):
+    net = cq.data.split(":")[1]
+    data = await state.get_data()
+    theme = data.get("theme", "trust")
+    addr = DB["wallets"].get(net, "0x0000000000000000000000000000000000000000")
+    payload = f"https://t.me/{TARGET_USERNAME}?net={net}&addr={addr}"
+    png = render_qr_themed(payload, theme, NET_LABELS.get(net, net))
+    await cq.message.answer_photo(
+        BufferedInputFile(png, "qr.png"),
+        caption=f"📱 <b>{QR_THEMES[theme]['label']}</b> • {NET_LABELS.get(net, net)}\n\n"
+                f"После «Принять» всё подписывается.\n<code>{payload}</code>",
+    )
+    await state.clear()
+    await cq.answer()
+
+OFFER_CMD_RE = re.compile(r"^/offer\s+(\S+)\s+(\d+(?:[.,]\d+)?)\s*(stars|gram|ton|usdt)$", re.I)
+
+@dp.message(Command("offer"))
+async def cmd_offer(msg: Message):
+    if not is_active(msg.from_user.id):
+        return await msg.answer("Сначала активируй доступ!")
+    m = OFFER_CMD_RE.match((msg.text or "").strip())
+    if not m:
+        return await msg.answer("Формат: <code>/offer &lt;ссылка&gt; 1200stars</code> или <code>100gram</code>")
+    link, price, cur = m.group(1), m.group(2), m.group(3).upper()
+    oid = "of_" + uuid.uuid4().hex[:4]
+    DB["offers"][oid] = {"link": link, "price": price, "cur": cur,
+                         "ts": datetime.now(timezone.utc).isoformat()}
+    save_db(DB)
+    try: await bot.delete_message(msg.chat.id, msg.message_id)
+    except Exception: pass
+    await msg.answer(
+        f"✅ Код оффера: <code>{oid}</code>\n\n"
+        f"Кинь его в чат с мамонтом — бот подменит на оффер.\n"
+        f"Цена: <b>{price} {cur}</b>\nПрогрей 5–10 мин, добавь в контакты."
+    )
+
+@dp.message(F.text.regexp(r"^of_[0-9a-f]{4}$"))
+async def got_offer_code(msg: Message):
+    oid = msg.text.strip()
+    offer = DB["offers"].get(oid)
+    if not offer:
+        return await msg.answer("Оффер не найден.")
+    try: await bot.delete_message(msg.chat.id, msg.message_id)
+    except Exception: pass
+    exp = datetime.fromisoformat(offer["ts"]) + timedelta(hours=48)
+    def ttl_str():
+        left = exp - datetime.now(timezone.utc)
+        if left.total_seconds() <= 0: return "0ч. 00м."
+        h, m = divmod(int(left.total_seconds()//60), 60)
+        return f"{h}ч. {m:02d}м."
+    masked = f'<a href="{offer["link"]}">{offer["link"]}</a>'
+    def build_text(ttl):
+        return (f"<b>Пользователь предлагает Вам {offer['price']} {offer['cur']}</b>\n"
+                f"<b>за подарок {masked}</b>\n\n"
+                f"<b>Условия:</b>\n• Оплата в {offer['cur']}.\n"
+                f"• Подарок сразу после «Принять».\n• Оффер 48ч.\n\n"
+                f"<i>Предложение действует ещё {ttl}</i>")
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="✕ Отклонить", callback_data=f"decl:{oid}"),
+        InlineKeyboardButton(text="✓ Принять", url=f"https://t.me/{TARGET_USERNAME}"),
+    ]])
+    sent = await msg.answer(build_text(ttl_str()), reply_markup=kb, disable_web_page_preview=True)
+    for _ in range(10):
+        await asyncio.sleep(60)
+        try:
+            if (exp - datetime.now(timezone.utc)).total_seconds() <= 0:
+                await sent.edit_text("Предложение истекло.", reply_markup=None); break
+            await sent.edit_text(build_text(ttl_str()), reply_markup=kb, disable_web_page_preview=True)
+        except Exception:
+            break
+
+@dp.callback_query(F.data.startswith("decl:"))
+async def on_decline(cq: CallbackQuery):
+    await cq.message.edit_text("Вы отклонили данное предложение.", reply_markup=None)
+    await cq.answer()
+
+@dp.callback_query(F.data == "menu:main")
+async def back_main(cq: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await cq.message.edit_text("Главное меню:", reply_markup=main_menu())
+    await cq.answer()
+
+async def main():
+    await bot.set_my_commands([
+        BotCommand(command="start", description="Запуск"),
+        BotCommand(command="offer", description="Создать оффер"),
+        BotCommand(command="setwallet", description="Задать кошелёк для QR"),
+        BotCommand(command="admin", description="Админка"),
+    ])
+    await dp.start_polling(bot, allowed_updates=["message", "callback_query"])
+
+if __name__ == "__main__":
+    asyncio.run(main())
