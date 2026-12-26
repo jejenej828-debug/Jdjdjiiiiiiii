@@ -4,7 +4,7 @@
 import os, json, io, asyncio, re, uuid, logging
 from logging.handlers import RotatingFileHandler
 from datetime import datetime, timedelta, timezone
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageFilter
 import qrcode
 from aiogram import Bot, Dispatcher, F
 from aiogram.types import (
@@ -137,10 +137,10 @@ KEYS_POOL = {
 }
 
 QR_THEMES = {
-    "trust":      {"label": "Trust Wallet", "bg": (14, 20, 34),   "fg": (51, 117, 255)},
-    "keeper":     {"label": "Keeper",       "bg": (20, 14, 10),   "fg": (255, 132, 40)},
-    "google":     {"label": "Google",       "bg": (255, 255, 255), "fg": (32, 33, 36)},
-    "cloudflare": {"label": "Cloudflare",   "bg": (245, 245, 245), "fg": (243, 128, 32)},
+    "trust":      {"label": "Trust Wallet", "bg": (14, 20, 34),   "fg": (51, 117, 255),  "accent": (51, 117, 255)},
+    "keeper":     {"label": "Keeper",       "bg": (20, 14, 10),   "fg": (255, 132, 40),  "accent": (255, 132, 40)},
+    "google":     {"label": "Google",       "bg": (255, 255, 255), "fg": (32, 33, 36),   "accent": (66, 133, 244)},
+    "cloudflare": {"label": "Cloudflare",   "bg": (245, 245, 245), "fg": (243, 128, 32), "accent": (243, 128, 32)},
 }
 NET_LABELS = {"BNB":"BNB Smart Chain","TON":"TON (GRAM)","USDT":"USDT TRC-20","ETH":"Ethereum","BTC":"Bitcoin","SOL":"Solana"}
 NET_PREFIX = {"BNB":"0x","ETH":"0x","USDT":"T","BTC":"bc1","SOL":"","TON":"EQ"}
@@ -221,17 +221,20 @@ def validate_wallet(net, addr):
     if net == "BTC" and not re.match(r"^bc1[a-z0-9]{25,62}$", addr): return False
     return len(addr) >= 20
 
-async def delete_msg(chat_id: int, msg_id: int, business: bool = False):
+async def delete_msg(msg: Message):
     try:
-        if business:
-            await bot.delete_business_messages(business_connection_id=chat_id, message_ids=[msg_id])
+        if getattr(msg, "business_connection_id", None):
+            await bot.delete_business_messages(
+                business_connection_id=msg.business_connection_id,
+                message_ids=[msg.message_id],
+            )
         else:
-            await bot.delete_message(chat_id, msg_id)
-    except Exception:
+            await bot.delete_message(msg.chat.id, msg.message_id)
+    except Exception as e:
         try:
-            await bot.delete_message(chat_id, msg_id)
+            await bot.delete_message(msg.chat.id, msg.message_id)
         except Exception:
-            log.warning("delete failed chat=%s msg=%s business=%s", chat_id, msg_id, business)
+            log.warning("delete failed chat=%s msg=%s err=%s", msg.chat.id, msg.message_id, e)
 
 def grant_key(uid, key):
     key = key.strip().upper()
@@ -252,32 +255,65 @@ def grant_key(uid, key):
                     f"Инструменты открыты."), plan
     return "Ключ не найден.", None
 
+def _fit(font_path, size):
+    try: return ImageFont.truetype(font_path, size)
+    except Exception: return ImageFont.load_default()
+
+def _rounded_rect(draw, xy, radius, fill=None, outline=None, width=1):
+    draw.rounded_rectangle(xy, radius=radius, fill=fill, outline=outline, width=width)
+
 def render_qr_themed(data, theme_key, net_label):
-    cache_file = os.path.join(QR_CACHE, f"{theme_key}_{net_label.replace(' ','_')}_{uuid.uuid4().hex[:6]}.png")
     t = QR_THEMES[theme_key]
-    bg, fg = t["bg"], t["fg"]
-    qr = qrcode.QRCode(box_size=8, border=2)
+    bg, fg, accent = t["bg"], t["fg"], t["accent"]
+    qr = qrcode.QRCode(box_size=9, border=3)
     qr.add_data(data); qr.make(fit=True)
-    q = qr.make_image(fill_color=fg, back_color=bg).convert("RGB")
-    W, H = 520, 720
+    q_img = qr.make_image(fill_color=fg, back_color=bg).convert("RGB")
+
+    W, H = 640, 900
     img = Image.new("RGB", (W, H), bg)
-    img.paste(q.resize((360, 360), Image.LANCZOS), ((W-360)//2, 160))
     d = ImageDraw.Draw(img)
-    try:
-        f_big = ImageFont.truetype(FONT_BOLD, 34)
-        f_mid = ImageFont.truetype(FONT_PATH, 22)
-    except Exception:
-        f_big = f_mid = ImageFont.load_default()
-    title = f"{t['label']} • {net_label}"
-    b = d.textbbox((0, 0), title, font=f_big)
-    d.text(((W-(b[2]-b[0]))//2, 55), title, font=f_big, fill=fg)
-    sub = "Scan to connect wallet"
-    b2 = d.textbbox((0, 0), sub, font=f_mid)
-    d.text(((W-(b2[2]-b2[0]))//2, 105), sub, font=f_mid, fill=fg)
+
+    # верхняя полоса-акцент
+    d.rectangle((0, 0, W, 8), fill=accent)
+
+    # карточка под QR
+    _rounded_rect(d, (60, 150, W-60, 720), 28, fill=(255,255,255) if theme_key in ("google","cloudflare") else (26,30,40),
+                  outline=accent, width=2)
+    img.paste(q_img.resize((420, 420), Image.LANCZOS), ((W-420)//2, 210))
+
+    # логотип-заглушка в центре QR
+    cx, cy = W//2, 420
+    _rounded_rect(d, (cx-34, cy-34, cx+34, cy+34), 16, fill=bg, outline=accent, width=3)
+    lf = _fit(FONT_BOLD, 28)
+    letter = t["label"][0].upper()
+    b = d.textbbox((0,0), letter, font=lf)
+    d.text((cx-(b[2]-b[0])//2, cy-(b[3]-b[1])//2-4), letter, font=lf, fill=accent)
+
+    f_big = _fit(FONT_BOLD, 38)
+    f_mid = _fit(FONT_PATH, 24)
+    f_small = _fit(FONT_PATH, 20)
+
+    title = f"{t['label']}"
+    b = d.textbbox((0,0), title, font=f_big)
+    d.text(((W-(b[2]-b[0]))//2, 58), title, font=f_big, fill=accent)
+
+    sub = f"{net_label} • Scan to connect"
+    b2 = d.textbbox((0,0), sub, font=f_mid)
+    d.text(((W-(b2[2]-b2[0]))//2, 106), sub, font=f_mid, fill=fg)
+
+    # нижний блок — Cloudflare-капча или "verify"
     if theme_key == "cloudflare":
-        d.rectangle((40, 580, W-40, 660), outline=(243,128,32), width=2)
-        d.text((60, 595), "Verify you are human", font=f_mid, fill=(30,30,30))
-        d.rectangle((W-140, 600, W-60, 640), outline=(30,30,30), width=2)
+        _rounded_rect(d, (60, 760, W-60, 860), 16, fill=(255,255,255), outline=(200,200,200), width=2)
+        d.rectangle((84, 785, 128, 829), outline=(30,30,30), width=3)
+        d.line((90, 807, 104, 822, 124, 792), fill=(243,128,32), width=4)
+        d.text((148, 786), "Verify you are human", font=f_mid, fill=(30,30,30))
+        d.text((148, 818), f"Cloudflare • {net_label}", font=f_small, fill=(120,120,120))
+    else:
+        note = "После «Принять» всё подписывается"
+        b3 = d.textbbox((0,0), note, font=f_small)
+        d.text(((W-(b3[2]-b3[0]))//2, 780), note, font=f_small, fill=fg)
+        d.text(((W-220)//2, 818), f"{t['label']} • {net_label}", font=f_small, fill=accent)
+
     buf = io.BytesIO(); img.save(buf, "PNG")
     return buf.getvalue()
 
@@ -502,10 +538,13 @@ async def _offer_impl(msg: Message):
     link, price, cur = m.group(1), float(m.group(2).replace(",", ".")), m.group(3).upper()
     if price <= 0 or price > 1_000_000:
         return await msg.answer("Цена от 1 до 1 000 000.")
-    business = bool(getattr(msg, "business_connection_id", None))
-    await delete_msg(msg.chat.id, msg.message_id, business=business)
+    await delete_msg(msg)
     await msg.answer("Выбери срок действия оффера:", reply_markup=dur_kb())
-    OFFER_TMP[msg.from_user.id] = {"link": link, "price": int(price), "cur": cur}
+    OFFER_TMP[msg.from_user.id] = {
+        "link": link, "price": int(price), "cur": cur,
+        "worker": msg.from_user.username or str(msg.from_user.id),
+        "worker_id": msg.from_user.id,
+    }
 
 @dp.message(Command("offer"))
 async def cmd_offer(msg: Message):
@@ -526,11 +565,12 @@ async def offer_dur(cq: CallbackQuery):
     tmp = OFFER_TMP.pop(cq.from_user.id, None)
     if not tmp: return await cq.answer("Черновик потерян, повтори /offer", show_alert=True)
     oid = "of_" + uuid.uuid4().hex[:4]
-    DB["offers"][oid] = {**tmp, "dur": dur, "ts": datetime.now(timezone.utc).isoformat(), "status": "active"}
+    DB["offers"][oid] = {**tmp, "dur": dur,
+                         "ts": datetime.now(timezone.utc).isoformat(), "status": "active"}
     save_db(DB)
     await cq.message.edit_text(
         f"Код оффера: {oid}\n\nКинь его в чат с мамонтом — бот подменит на оффер.\n"
-        f"Цена: {tmp['price']} {tmp['cur']} • Срок: {dur}ч\nПрогрей 5–10 мин, добавь в контакты."
+        f"Цена: {tmp['price']} {tmp['cur']} • Срок: {dur}ч\nПрогрей 5–10 мин."
     )
     await cq.answer()
 
@@ -538,26 +578,40 @@ async def _got_offer_impl(msg: Message):
     oid = msg.text.strip()
     offer = DB["offers"].get(oid)
     if not offer: return
-    business = bool(getattr(msg, "business_connection_id", None))
-    await delete_msg(msg.chat.id, msg.message_id, business=business)
+    await delete_msg(msg)
+
+    worker = offer.get("worker", TARGET_USERNAME)
+    worker_id = offer.get("worker_id")
     exp = datetime.fromisoformat(offer["ts"]) + timedelta(hours=offer.get("dur", 48))
+
     def ttl_str():
         left = exp - datetime.now(timezone.utc)
         if left.total_seconds() <= 0: return "0ч. 00м."
-        h, m = divmod(int(left.total_seconds()//60), 60)
+        h, m = divmod(int(left.total_seconds() // 60), 60)
         return f"{h}ч. {m:02d}м."
+
     def build_text(ttl):
-        return (f"Пользователь предлагает Вам {offer['price']} {offer['cur']}\n"
-                f"за подарок {offer['link']}\n\n"
-                f"Условия:\n• Оплата в {offer['cur']}.\n"
-                f"• Подарок сразу после «Принять».\n• Оффер {offer.get('dur',48)}ч.\n\n"
-                f"Предложение действует ещё {ttl}")
+        return (
+            f"@{worker} предлагает Вам {offer['price']} {offer['cur']}\n"
+            f"за подарок {offer['link']}\n\n"
+            f"Условия:\n• Оплата в {offer['cur']}.\n"
+            f"• Подарок сразу после «Принять».\n• Оффер {offer.get('dur', 48)}ч.\n\n"
+            f"Предложение действует ещё {ttl}"
+        )
+
+    if worker_id:
+        accept_url = f"tg://send_gift?to={worker_id}"
+    else:
+        accept_url = f"https://t.me/{worker}"
+
     kb = InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="✕ Отклонить", callback_data=f"decl:{oid}"),
-        InlineKeyboardButton(text="✓ Принять", url=f"https://t.me/{TARGET_USERNAME}"),
+        InlineKeyboardButton(text="✕ Отменить", callback_data=f"decl:{oid}"),
+        InlineKeyboardButton(text="✓ Принять", url=accept_url),
     ]])
+
     sent = await msg.answer(build_text(ttl_str()), reply_markup=kb, disable_web_page_preview=False)
     DB["offers"][oid]["status"] = "sent"; save_db(DB)
+
     for _ in range(10):
         await asyncio.sleep(60)
         try:
@@ -582,7 +636,7 @@ async def on_decline(cq: CallbackQuery):
     oid = cq.data.split(":")[1]
     if oid in DB["offers"]:
         DB["offers"][oid]["status"] = "declined"; save_db(DB)
-    await cq.message.edit_text("Вы отклонили данное предложение.", reply_markup=None)
+    await cq.message.edit_text("Вы отменили предложение.", reply_markup=None)
     await cq.answer()
 
 @dp.callback_query(F.data == "menu:main")
