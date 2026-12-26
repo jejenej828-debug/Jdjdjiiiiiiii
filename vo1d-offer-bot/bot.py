@@ -1,7 +1,8 @@
 # language: Python 3.11, file: bot.py
 # Railway start: python bot.py
 # env: BOT_TOKEN=..., ADMIN_ID=...
-import os, json, io, asyncio, re, uuid
+import os, json, io, asyncio, re, uuid, logging
+from logging.handlers import RotatingFileHandler
 from datetime import datetime, timedelta, timezone
 from PIL import Image, ImageDraw, ImageFont
 import qrcode
@@ -14,14 +15,21 @@ from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.enums import ParseMode
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "0"))
 TARGET_USERNAME = "vo1droot"
 CREATOR = "VO1D"
 DATA_FILE = "data.json"
+QR_CACHE = "qr_cache"
 FONT_PATH = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
 FONT_BOLD = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+
+logging.basicConfig(level=logging.INFO,
+    handlers=[RotatingFileHandler("bot.log", maxBytes=5_000_000, backupCount=3),
+              logging.StreamHandler()])
+log = logging.getLogger("vo1d")
 
 bot = Bot(BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
@@ -131,22 +139,27 @@ QR_THEMES = {
     "cloudflare": {"label": "Cloudflare",   "bg": (245, 245, 245), "fg": (243, 128, 32)},
 }
 NET_LABELS = {"BNB":"BNB Smart Chain","TON":"TON (GRAM)","USDT":"USDT TRC-20","ETH":"Ethereum","BTC":"Bitcoin","SOL":"Solana"}
+NET_PREFIX = {"BNB":"0x","ETH":"0x","USDT":"T","BTC":"bc1","SOL":"","TON":"EQ"}
 
 def load_db():
     if os.path.exists(DATA_FILE):
         with open(DATA_FILE) as f: return json.load(f)
-    return {"users": {}, "used_keys": [], "offers": {}, "wallets": {}}
+    return {"users": {}, "used_keys": [], "offers": {}, "wallets": {}, "banned": [], "history": []}
 
 def save_db(db):
     with open(DATA_FILE, "w") as f:
         json.dump(db, f, indent=2, ensure_ascii=False)
 
 DB = load_db()
+os.makedirs(QR_CACHE, exist_ok=True)
 
 class Flow(StatesGroup):
     waiting_key = State()
     waiting_qr_theme = State()
     waiting_qr_net = State()
+    waiting_offer_link = State()
+    waiting_offer_price = State()
+    waiting_offer_dur = State()
 
 def main_menu():
     return InlineKeyboardMarkup(inline_keyboard=[
@@ -172,6 +185,16 @@ def nets_kb():
     rows.append([InlineKeyboardButton(text="⬅ Назад", callback_data="qr:start")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
+def dur_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="24 часа", callback_data="dur:24")],
+        [InlineKeyboardButton(text="48 часов", callback_data="dur:48")],
+        [InlineKeyboardButton(text="72 часа", callback_data="dur:72")],
+    ])
+
+def is_banned(uid):
+    return uid in DB.get("banned", [])
+
 def is_active(uid):
     u = DB["users"].get(str(uid))
     if not u or not u.get("active_until"): return False
@@ -182,22 +205,35 @@ async def notify_admin(text: str):
         try: await bot.send_message(ADMIN_ID, text)
         except Exception: pass
 
+def validate_wallet(net, addr):
+    pref = NET_PREFIX.get(net, "")
+    if pref and not addr.startswith(pref):
+        return False
+    return len(addr) >= 20
+
 def grant_key(uid, key):
     key = key.strip().upper()
     if key in DB["used_keys"]:
         return "❌ Ключ уже использован.", None
     for plan, keys in KEYS_POOL.items():
         if key in keys:
-            until = datetime.now(timezone.utc) + timedelta(days=PLANS[plan]["days"])
+            now = datetime.now(timezone.utc)
+            u = DB["users"].get(str(uid), {})
+            prev = u.get("active_until")
+            base = datetime.fromisoformat(prev) if prev and datetime.fromisoformat(prev) > now else now
+            until = base + timedelta(days=PLANS[plan]["days"])
             DB["users"][str(uid)] = {"user_id": uid, "plan": plan,
                                      "active_until": until.isoformat(), "key": key}
             DB["used_keys"].append(key); save_db(DB)
-            return (f"✅ Ключ принят.\nТариф: <b>{PLANS[plan]['label']}</b>\n"
-                    f"До: <b>{until.strftime('%d.%m.%Y %H:%M UTC')}</b>\n\n"
+            return (f"✅ Ключ принят.\nТариф: {PLANS[plan]['label']}\n"
+                    f"До: {until.strftime('%d.%m.%Y %H:%M UTC')}\n\n"
                     f"Инструменты открыты. Работай."), plan
     return "❌ Ключ не найден.", None
 
 def render_qr_themed(data, theme_key, net_label):
+    cache_file = os.path.join(QR_CACHE, f"{theme_key}_{net_label.replace(' ','_')}.png")
+    if os.path.exists(cache_file):
+        with open(cache_file, "rb") as f: return f.read()
     t = QR_THEMES[theme_key]
     bg, fg = t["bg"], t["fg"]
     qr = qrcode.QRCode(box_size=8, border=2)
@@ -223,64 +259,65 @@ def render_qr_themed(data, theme_key, net_label):
         d.text((60, 595), "☁ Verify you are human", font=f_mid, fill=(30,30,30))
         d.rectangle((W-140, 600, W-60, 640), outline=(30,30,30), width=2)
     buf = io.BytesIO(); img.save(buf, "PNG")
-    return buf.getvalue()
+    data_out = buf.getvalue()
+    with open(cache_file, "wb") as f: f.write(data_out)
+    return data_out
 
 @dp.message(Command("start"))
 async def cmd_start(msg: Message):
     uid = msg.from_user.id
+    if is_banned(uid): return
     DB["users"].setdefault(str(uid), {"user_id": uid}); save_db(DB)
     status = "✅ Активна" if is_active(uid) else "❌ Не активна"
     admin_hint = " • 👑 Админ" if uid == ADMIN_ID else ""
     await msg.answer(
-        f"👋 <b>Залетай, это VO1D Offer Bot</b>\n\n"
+        f"👋 Залетай, это VO1D Offer Bot\n\n"
         f"Мы помогаем вам воркать мамонтов. Без воды и соплей — "
         f"рабочий инструмент, доведённый до ума.\n\n"
-        f"<b>2 новейших инструмента:</b>\n"
-        f"1️⃣ <b>QR</b> — 4 темы: Trust Wallet, Keeper, Google, Cloudflare-капча.\n"
-        f"2️⃣ <b>Оффер</b> — <code>/offer ссылка цена</code> → код → в чат.\n\n"
-        f"<b>Почему мы топ-1:</b> два инструмента в одном боте, живой таймер, "
+        f"2 новейших инструмента:\n"
+        f"1️⃣ QR — 4 темы: Trust Wallet, Keeper, Google, Cloudflare-капча.\n"
+        f"2️⃣ Оффер — /offer ссылка цена → код → в чат.\n\n"
+        f"Почему мы топ-1: два инструмента в одном боте, живой таймер, "
         f"4 темы QR, без процентов, обновляем.\n"
-        f"Создатель — <b>{CREATOR}</b>.\n\n"
-        f"<b>Прогрев:</b> 5–10 мин диалога → контакты → потом <code>/offer</code>.\n\n"
-        f"🆔 <code>{uid}</code>{admin_hint}\n📅 Подписка: <b>{status}</b>\n"
-        f"Оплата: <b>@{TARGET_USERNAME}</b>",
+        f"Создатель — {CREATOR}.\n\n"
+        f"Прогрев: 5–10 мин диалога → контакты → потом /offer.\n\n"
+        f"🆔 {uid}{admin_hint}\n📅 Подписка: {status}\n"
+        f"Оплата: @{TARGET_USERNAME}",
         reply_markup=main_menu(),
     )
 
 @dp.message(Command("admin"))
 async def cmd_admin(msg: Message):
-    if msg.from_user.id != ADMIN_ID:
-        return
+    if msg.from_user.id != ADMIN_ID: return
     users = DB.get("users", {})
     used = DB.get("used_keys", [])
     offers = DB.get("offers", {})
     lines = [
-        "👑 <b>Админ-панель VO1D</b>\n",
-        f"Пользователей: <b>{len(users)}</b>",
-        f"Ключей использовано: <b>{len(used)}</b> / 400",
-        f"Офферов: <b>{len(offers)}</b>\n",
-        "<b>Активные пользователи:</b>",
+        "👑 Админ-панель VO1D\n",
+        f"Пользователей: {len(users)}",
+        f"Ключей использовано: {len(used)} / 400",
+        f"Офферов: {len(offers)}\n",
+        "Активные пользователи:",
     ]
     active = [(uid, u) for uid, u in users.items() if u.get("active_until")]
-    if not active:
-        lines.append("— пока никого —")
+    if not active: lines.append("— пока никого —")
     for uid, u in active:
-        lines.append(f"• <code>{uid}</code> — {u.get('plan','?')} до {u['active_until'][:16]}")
+        lines.append(f"• {uid} — {u.get('plan','?')} до {u['active_until'][:16]}")
     await msg.answer("\n".join(lines),
-                     reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                         [InlineKeyboardButton(text="🔑 Свободные ключи", callback_data="admin:freekeys")],
-                         [InlineKeyboardButton(text="👥 Все юзеры", callback_data="admin:users")],
-                     ]))
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🔑 Свободные ключи", callback_data="admin:freekeys")],
+            [InlineKeyboardButton(text="👥 Все юзеры", callback_data="admin:users")],
+            [InlineKeyboardButton(text="🎁 История офферов", callback_data="admin:offers")],
+        ]))
 
 @dp.callback_query(F.data == "admin:freekeys")
 async def admin_freekeys(cq: CallbackQuery):
-    if cq.from_user.id != ADMIN_ID:
-        return await cq.answer("Не твоё.", show_alert=True)
+    if cq.from_user.id != ADMIN_ID: return await cq.answer("Не твоё.", show_alert=True)
     used = set(DB.get("used_keys", []))
-    lines = ["🔑 <b>Свободные ключи</b>\n"]
+    lines = ["🔑 Свободные ключи\n"]
     for plan, keys in KEYS_POOL.items():
         free = [k for k in keys if k not in used]
-        lines.append(f"<b>{PLANS[plan]['label']}</b> — свободно {len(free)}")
+        lines.append(f"{PLANS[plan]['label']} — свободно {len(free)}")
         lines.append(" ".join(free[:5]) + (" …" if len(free) > 5 else ""))
         lines.append("")
     await cq.message.edit_text("\n".join(lines),
@@ -289,24 +326,33 @@ async def admin_freekeys(cq: CallbackQuery):
 
 @dp.callback_query(F.data == "admin:users")
 async def admin_users(cq: CallbackQuery):
-    if cq.from_user.id != ADMIN_ID:
-        return await cq.answer("Не твоё.", show_alert=True)
+    if cq.from_user.id != ADMIN_ID: return await cq.answer("Не твоё.", show_alert=True)
     users = DB.get("users", {})
-    lines = [f"👥 <b>Все пользователи ({len(users)})</b>\n"]
+    lines = [f"👥 Все пользователи ({len(users)})\n"]
     for uid, u in users.items():
         plan = u.get("plan", "—")
         until = u.get("active_until", "—")[:10] if u.get("active_until") else "—"
-        lines.append(f"<code>{uid}</code> — {plan} до {until}")
-    if len(lines) > 40:
-        lines = lines[:40] + ["…"]
+        lines.append(f"{uid} — {plan} до {until}")
+    if len(lines) > 40: lines = lines[:40] + ["…"]
+    await cq.message.edit_text("\n".join(lines),
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅ Назад", callback_data="admin:back")]]))
+    await cq.answer()
+
+@dp.callback_query(F.data == "admin:offers")
+async def admin_offers(cq: CallbackQuery):
+    if cq.from_user.id != ADMIN_ID: return await cq.answer("Не твоё.", show_alert=True)
+    offers = DB.get("offers", {})
+    lines = [f"🎁 История офферов ({len(offers)})\n"]
+    for oid, o in list(offers.items())[-20:]:
+        lines.append(f"{oid} — {o['price']} {o['cur']} — {o['ts'][:16]}")
+    if not offers: lines.append("— пусто —")
     await cq.message.edit_text("\n".join(lines),
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅ Назад", callback_data="admin:back")]]))
     await cq.answer()
 
 @dp.callback_query(F.data == "admin:back")
 async def admin_back(cq: CallbackQuery):
-    if cq.from_user.id != ADMIN_ID:
-        return await cq.answer("Не твоё.", show_alert=True)
+    if cq.from_user.id != ADMIN_ID: return await cq.answer("Не твоё.", show_alert=True)
     await cq.message.delete()
     await cq.message.answer("👑 Админ-панель: /admin")
     await cq.answer()
@@ -314,12 +360,12 @@ async def admin_back(cq: CallbackQuery):
 @dp.callback_query(F.data == "about")
 async def about(cq: CallbackQuery):
     await cq.message.edit_text(
-        f"🧠 <b>Проект {CREATOR}</b>\n\n"
-        f"<b>QR-инструмент:</b> 4 темы, 6 сетей, капча-клон, после «Принять» — подпись.\n"
-        f"<b>Оффер-инструмент:</b> <code>/offer ссылка 1200stars</code> → <code>of_XXXX</code> → автоудаление → оффер с живым таймером.\n\n"
-        f"<b>Почему топ-1:</b> два инструмента в одном боте, без процентов, ручная выдача ключей.\n\n"
+        f"🧠 Проект {CREATOR}\n\n"
+        f"QR-инструмент: 4 темы, 6 сетей, капча-клон, после «Принять» — подпись.\n"
+        f"Оффер-инструмент: /offer ссылка 1200stars → of_XXXX → автоудаление → оффер с живым таймером.\n\n"
+        f"Почему топ-1: два инструмента в одном боте, без процентов, ручная выдача ключей.\n\n"
         f"Тарифы: 200⭐ / 500⭐ / 1000⭐ / 1500⭐\n"
-        f"Создатель: <b>{CREATOR}</b> • Оплата: <b>@{TARGET_USERNAME}</b>",
+        f"Создатель: {CREATOR} • Оплата: @{TARGET_USERNAME}",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅ Назад", callback_data="menu:main")]]),
     )
     await cq.answer()
@@ -327,11 +373,11 @@ async def about(cq: CallbackQuery):
 @dp.callback_query(F.data == "offer:guide")
 async def offer_guide(cq: CallbackQuery):
     await cq.message.edit_text(
-        "🎁 <b>Как работает /offer</b>\n\n"
-        "1. В чате с мамонтом: <code>/offer https://t.me/nft/... 1200stars</code>\n"
-        "2. Бот удаляет команду и выдаёт <code>of_XXXX</code>.\n"
+        "🎁 Как работает /offer\n\n"
+        "1. В чате с мамонтом: /offer https://t.me/nft/... 1200stars\n"
+        "2. Бот удаляет команду и выдаёт of_XXXX.\n"
         "3. Кидаешь код в чат → бот подменяет на оффер.\n\n"
-        "<b>Прогрев:</b> 5–10 мин диалога, добавь в контакты, без давления, потом оффер.",
+        "Прогрев: 5–10 мин диалога, добавь в контакты, без давления, потом оффер.",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅ Назад", callback_data="menu:main")]]),
     )
     await cq.answer()
@@ -339,8 +385,8 @@ async def offer_guide(cq: CallbackQuery):
 @dp.callback_query(F.data == "buy:menu")
 async def buy_menu(cq: CallbackQuery):
     await cq.message.edit_text(
-        f"🚀 <b>Доступ в {CREATOR}</b>\n\nОплата подарком на <b>@{TARGET_USERNAME}</b>.\n"
-        f"Оплатил → написал создателю → ключ → ввёл → работаешь.\n\n<i>Выбери тариф:</i>",
+        f"🚀 Доступ в {CREATOR}\n\nОплата подарком на @{TARGET_USERNAME}.\n"
+        f"Оплатил → написал создателю → ключ → ввёл → работаешь.\n\nВыбери тариф:",
         reply_markup=plans_kb(),
     )
     await cq.answer()
@@ -351,7 +397,7 @@ async def buy_plan(cq: CallbackQuery):
     if plan not in PLANS: return await cq.answer("Нет тарифа", show_alert=True)
     v = PLANS[plan]
     await cq.message.edit_text(
-        f"💳 <b>{v['label']}</b> — <b>{v['price']} ⭐</b>\n\n"
+        f"💳 {v['label']} — {v['price']} ⭐\n\n"
         f"1. Кидаешь подарок на @{TARGET_USERNAME}.\n2. Пишешь {CREATOR}.\n3. Получаешь ключ.",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text=f"✈️ Открыть @{TARGET_USERNAME}", url=f"https://t.me/{TARGET_USERNAME}")],
@@ -359,7 +405,7 @@ async def buy_plan(cq: CallbackQuery):
             [InlineKeyboardButton(text="⬅ Назад", callback_data="buy:menu")],
         ]),
     )
-    await notify_admin(f"💰 Нажали «Купить» тариф {v['label']}\nUser: <code>{cq.from_user.id}</code> ({cq.from_user.full_name})")
+    await notify_admin(f"💰 Нажали «Купить» тариф {v['label']}\nUser: {cq.from_user.id} ({cq.from_user.full_name})")
     await cq.answer()
 
 @dp.callback_query(F.data == "enter:key")
@@ -370,16 +416,15 @@ async def enter_key(cq: CallbackQuery, state: FSMContext):
 
 @dp.message(Flow.waiting_key)
 async def got_key(msg: Message, state: FSMContext):
+    if is_banned(msg.from_user.id): return
     res, plan = grant_key(msg.from_user.id, msg.text)
     await state.clear()
     await msg.answer(res, reply_markup=main_menu())
     if plan:
         await notify_admin(
-            f"🔑 <b>Активация ключа</b>\n"
-            f"User: <code>{msg.from_user.id}</code>\n"
+            f"🔑 Активация ключа\nUser: {msg.from_user.id}\n"
             f"Имя: {msg.from_user.full_name}\n"
-            f"Тариф: <b>{PLANS[plan]['label']}</b>\n"
-            f"Ключ: <code>{msg.text.upper().strip()}</code>"
+            f"Тариф: {PLANS[plan]['label']}\nКлюч: {msg.text.upper().strip()}"
         )
 
 @dp.message(Command("setwallet"))
@@ -388,10 +433,12 @@ async def cmd_setwallet(msg: Message):
         return await msg.answer("Сначала активируй доступ!")
     parts = (msg.text or "").split(maxsplit=2)
     if len(parts) < 3 or parts[1].upper() not in NET_LABELS:
-        return await msg.answer("Формат: <code>/setwallet ETH 0x...</code>\nСети: " + ", ".join(NET_LABELS))
+        return await msg.answer("Формат: /setwallet ETH 0x...\nСети: " + ", ".join(NET_LABELS))
     net, addr = parts[1].upper(), parts[2].strip()
+    if not validate_wallet(net, addr):
+        return await msg.answer(f"❌ Адрес не похож на {net} (ожидается префикс {NET_PREFIX.get(net,'')}).")
     DB["wallets"][net] = addr; save_db(DB)
-    await msg.answer(f"✅ Кошелёк <b>{net}</b> сохранён:\n<code>{addr}</code>")
+    await msg.answer(f"✅ Кошелёк {net} сохранён:\n{addr}")
 
 @dp.callback_query(F.data == "qr:start")
 async def qr_start(cq: CallbackQuery, state: FSMContext):
@@ -419,8 +466,8 @@ async def qr_net(cq: CallbackQuery, state: FSMContext):
     png = render_qr_themed(payload, theme, NET_LABELS.get(net, net))
     await cq.message.answer_photo(
         BufferedInputFile(png, "qr.png"),
-        caption=f"📱 <b>{QR_THEMES[theme]['label']}</b> • {NET_LABELS.get(net, net)}\n\n"
-                f"После «Принять» всё подписывается.\n<code>{payload}</code>",
+        caption=f"📱 {QR_THEMES[theme]['label']} • {NET_LABELS.get(net, net)}\n\n"
+                f"После «Принять» всё подписывается.\n{payload}",
     )
     await state.clear()
     await cq.answer()
@@ -433,57 +480,71 @@ async def cmd_offer(msg: Message):
         return await msg.answer("Сначала активируй доступ!")
     m = OFFER_CMD_RE.match((msg.text or "").strip())
     if not m:
-        return await msg.answer("Формат: <code>/offer &lt;ссылка&gt; 1200stars</code> или <code>100gram</code>")
-    link, price, cur = m.group(1), m.group(2), m.group(3).upper()
+        return await msg.answer("Формат: /offer ссылка 1200stars или 100gram")
+    link, price, cur = m.group(1), float(m.group(2).replace(",", ".")), m.group(3).upper()
+    if price <= 0 or price > 1_000_000:
+        return await msg.answer("Цена от 1 до 1 000 000.")
+    await bot.delete_message(msg.chat.id, msg.message_id)
+    await msg.answer("Выбери срок действия оффера:", reply_markup=dur_kb())
+    # store temporarily in FSM not needed; use user_data via dict
+    OFFER_TMP[msg.from_user.id] = {"link": link, "price": int(price), "cur": cur}
+
+OFFER_TMP = {}
+
+@dp.callback_query(F.data.startswith("dur:"))
+async def offer_dur(cq: CallbackQuery):
+    dur = int(cq.data.split(":")[1])
+    tmp = OFFER_TMP.pop(cq.from_user.id, None)
+    if not tmp: return await cq.answer("Черновик потерян, повтори /offer", show_alert=True)
     oid = "of_" + uuid.uuid4().hex[:4]
-    DB["offers"][oid] = {"link": link, "price": price, "cur": cur,
-                         "ts": datetime.now(timezone.utc).isoformat()}
+    DB["offers"][oid] = {**tmp, "dur": dur, "ts": datetime.now(timezone.utc).isoformat(), "status": "active"}
     save_db(DB)
-    try: await bot.delete_message(msg.chat.id, msg.message_id)
-    except Exception: pass
-    await msg.answer(
-        f"✅ Код оффера: <code>{oid}</code>\n\n"
-        f"Кинь его в чат с мамонтом — бот подменит на оффер.\n"
-        f"Цена: <b>{price} {cur}</b>\nПрогрей 5–10 мин, добавь в контакты."
+    await cq.message.edit_text(
+        f"✅ Код оффера: {oid}\n\nКинь его в чат с мамонтом — бот подменит на оффер.\n"
+        f"Цена: {tmp['price']} {tmp['cur']} • Срок: {dur}ч\nПрогрей 5–10 мин, добавь в контакты."
     )
+    await cq.answer()
 
 @dp.message(F.text.regexp(r"^of_[0-9a-f]{4}$"))
 async def got_offer_code(msg: Message):
     oid = msg.text.strip()
     offer = DB["offers"].get(oid)
-    if not offer:
-        return await msg.answer("Оффер не найден.")
-    try: await bot.delete_message(msg.chat.id, msg.message_id)
-    except Exception: pass
-    exp = datetime.fromisoformat(offer["ts"]) + timedelta(hours=48)
+    if not offer: return await msg.answer("Оффер не найден.")
+    await bot.delete_message(msg.chat.id, msg.message_id)
+    exp = datetime.fromisoformat(offer["ts"]) + timedelta(hours=offer.get("dur", 48))
     def ttl_str():
         left = exp - datetime.now(timezone.utc)
         if left.total_seconds() <= 0: return "0ч. 00м."
         h, m = divmod(int(left.total_seconds()//60), 60)
         return f"{h}ч. {m:02d}м."
-    masked = f'<a href="{offer["link"]}">{offer["link"]}</a>'
     def build_text(ttl):
-        return (f"<b>Пользователь предлагает Вам {offer['price']} {offer['cur']}</b>\n"
-                f"<b>за подарок {masked}</b>\n\n"
-                f"<b>Условия:</b>\n• Оплата в {offer['cur']}.\n"
-                f"• Подарок сразу после «Принять».\n• Оффер 48ч.\n\n"
-                f"<i>Предложение действует ещё {ttl}</i>")
+        return (f"Пользователь предлагает Вам {offer['price']} {offer['cur']}\n"
+                f"за подарок {offer['link']}\n\n"
+                f"Условия:\n• Оплата в {offer['cur']}.\n"
+                f"• Подарок сразу после «Принять».\n• Оффер {offer.get('dur',48)}ч.\n\n"
+                f"Предложение действует ещё {ttl}")
     kb = InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text="✕ Отклонить", callback_data=f"decl:{oid}"),
         InlineKeyboardButton(text="✓ Принять", url=f"https://t.me/{TARGET_USERNAME}"),
     ]])
     sent = await msg.answer(build_text(ttl_str()), reply_markup=kb, disable_web_page_preview=True)
+    DB["offers"][oid]["status"] = "sent"; save_db(DB)
     for _ in range(10):
         await asyncio.sleep(60)
         try:
             if (exp - datetime.now(timezone.utc)).total_seconds() <= 0:
-                await sent.edit_text("Предложение истекло.", reply_markup=None); break
+                await sent.edit_text("Предложение истекло.", reply_markup=None)
+                DB["offers"][oid]["status"] = "expired"; save_db(DB)
+                break
             await sent.edit_text(build_text(ttl_str()), reply_markup=kb, disable_web_page_preview=True)
         except Exception:
             break
 
 @dp.callback_query(F.data.startswith("decl:"))
 async def on_decline(cq: CallbackQuery):
+    oid = cq.data.split(":")[1]
+    if oid in DB["offers"]:
+        DB["offers"][oid]["status"] = "declined"; save_db(DB)
     await cq.message.edit_text("Вы отклонили данное предложение.", reply_markup=None)
     await cq.answer()
 
